@@ -42,7 +42,6 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
-#include <fcntl.h>
 #include <stdlib.h>
 
 #include "teobase/socket.h"
@@ -79,30 +78,10 @@ static ssize_t _trudpUdpReadEventLoop(int fd, void *buffer, size_t buffer_size,
  * @param fd
  */
 void trudpUdpSetNonblock(int fd) { // deprecated
-
-    #if defined(HAVE_MINGW) || defined(_WIN32) || defined(_WIN64)
-    //-------------------------
-    // Set the socket I/O mode: In this case FIONBIO
-    // enables or disables the blocking mode for the
-    // socket based on the numerical value of iMode.
-    // If iMode = 0, blocking is enabled;
-    // If iMode != 0, non-blocking mode is enabled.
-
-    int iResult;
-    u_long iMode = 1;
-
-    iResult = ioctlsocket(fd, FIONBIO, &iMode);
-    if (iResult != NO_ERROR)
-      printf("ioctlsocket failed with error: %ld\n", iResult);
-
-    #else
-    int flags;
-
-    flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    #endif
+    if (teosockSetBlockingMode(fd, TEOSOCK_NON_BLOCKING_MODE) != TEOSOCK_SOCKET_SUCCESS) {
+        LTRACK_E("Trudp", "Failed to set non-blocking mode on socket %d.", fd);
+    }
 }
-
 
 void _trudpCallUdpDataSentCallback(int bytes_sent) {
     trudpUdpDataSentCallback_t callback_copy =
