@@ -1,7 +1,7 @@
 /*
  * The MIT License
  *
- * Copyright 2016-2018 Kirill Scherba <kirill@scherba.ru>.
+ * Copyright 2016-2020 Kirill Scherba <kirill@scherba.ru>.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -26,20 +26,22 @@
  * Packet queue: extended queue module used as TR-UDP send and receive queue
  */
 
+#include "packet_queue.h"
+
 #include <stdlib.h>
-#include <stdint.h>
 #include <string.h>
 
-#include "packet_queue.h"
+#include "teobase/types.h"
+
 #include "packet.h"
 
 // Local functions
-
 #ifdef RESERVED
 static trudpPacketQueueData *_trudpPacketQueueAddTime(trudpPacketQueue *tq,
         void *packet, size_t packet_length, uint64_t expected_time);
 trudpPacketQueueData *trudpPacketQueueFindByTime(trudpPacketQueue *tq, uint64_t t);
 #endif
+
 /**
  * Create new Packet queue
  *
@@ -48,6 +50,7 @@ trudpPacketQueueData *trudpPacketQueueFindByTime(trudpPacketQueue *tq, uint64_t 
 trudpPacketQueue *trudpPacketQueueNew() {
     trudpPacketQueue *tq = (trudpPacketQueue *)malloc(sizeof(trudpPacketQueue));
     tq->q = teoQueueNew();
+    tq->idx = teoMapNew(100, 1);
     return tq;
 }
 /**
@@ -57,6 +60,7 @@ trudpPacketQueue *trudpPacketQueueNew() {
  */
 void trudpPacketQueueDestroy(trudpPacketQueue *tq) {
     if(tq) {
+        teoMapDestroy(tq->idx);
         teoQueueDestroy(tq->q);
         free(tq);
     }
@@ -68,13 +72,16 @@ void trudpPacketQueueDestroy(trudpPacketQueue *tq) {
  * @return Zero at success
  */
 int trudpPacketQueueFree(trudpPacketQueue *tq) {
-    return tq && tq->q ? teoQueueFree(tq->q) : -1;
+    if(!tq) return 1;
+    teoMapClear(tq->idx);
+    teoQueueFree(tq->q);
+    return 0;
 }
 
 /**
  * Get number of elements in Packet queue
  *
- * @param tq
+ * @param tq Pointer to trudpPacketQueue
  *
  * @return Number of elements in TR-UPD queue
  */
@@ -82,8 +89,6 @@ size_t trudpPacketQueueSize(trudpPacketQueue *tq) {
     return teoQueueSize(tq->q);
 }
 
-trudpPacketQueueData *trudpPacketQueueAdd(trudpPacketQueue *tq,
-        void *packet, size_t packet_length, uint64_t expected_time);
 /**
  * Get pointer to trudpQueueData from trudpPacketQueueData pointer
  * @param tqd Pointer to trudpPacketQueueData
@@ -93,6 +98,7 @@ teoQueueData *trudpPacketQueueDataToQueueData(
     trudpPacketQueueData *tqd) {
     return tqd ? (teoQueueData *)((char*)tqd - sizeof(teoQueueData)) : NULL;
 }
+
 /**
  * Remove element from Packet queue
  *
@@ -103,8 +109,13 @@ teoQueueData *trudpPacketQueueDataToQueueData(
  */
 int trudpPacketQueueDelete(trudpPacketQueue *tq,
     trudpPacketQueueData *tqd) {
+
+    uint32_t id = trudpPacketGetId(trudpPacketQueueDataGetPacket(tqd));
+    teoMapDelete(tq->idx, (uint8_t*)&id, sizeof(id));
+
     return teoQueueDelete(tq->q, trudpPacketQueueDataToQueueData(tqd));
 }
+
 /**
  * Move element to the end of list
  *
@@ -143,6 +154,10 @@ trudpPacketQueueData *trudpPacketQueueAdd(trudpPacketQueue *tq, void *packet,
     tqd->packet_length = packet_length;
     tqd->retrieves = 0;
 
+    // Add queue data to index
+    uint32_t id = trudpPacketGetId(trudpPacketQueueDataGetPacket(tqd));
+    teoMapAdd(tq->idx, (uint8_t*)&id, sizeof(id), (uint8_t*)&tqd, sizeof(tqd));
+
     return tqd;
 }
 
@@ -157,45 +172,33 @@ trudpPacketQueueData *trudpPacketQueueAdd(trudpPacketQueue *tq, void *packet,
 trudpPacketQueueData *trudpPacketQueueFindById(trudpPacketQueue *tq,
         uint32_t id) {
 
-    trudpPacketQueueData *rv = NULL;
-
-    teoQueueIterator *it = teoQueueIteratorNew(tq->q);
-    if(it != NULL) {
-
-        while(teoQueueIteratorNext(it)) {
-
-            trudpPacketQueueData *tqd = (trudpPacketQueueData *)
-                    ((teoQueueData *)teoQueueIteratorElement(it))->data;
-
-            if(trudpPacketGetId(tqd->packet) == id) {
-                rv = tqd;
-                break;
-            }
-        }
-        teoQueueIteratorFree(it);
-    }
-
-    return rv;
+    size_t data_len;
+    uint8_t *data = teoMapGet(tq->idx, (uint8_t*)&id, sizeof(id), &data_len);
+    if(data == (uint8_t*)-1) return NULL;
+    // The map stores the pointer immediately after a four-byte ID.
+    // Its address need not be aligned for a pointer on 64-bit targets.
+    trudpPacketQueueData *entry;
+    memcpy(&entry, data, sizeof(entry));
+    return entry;
 }
 
 /**
  * Get first element from Packet Queue
  *
  * @param tq Pointer to trudpPacketQueue
-
+ *
  * @return Pointer to trudpPacketQueueData or NULL if not found
  */
 trudpPacketQueueData *trudpPacketQueueGetFirst(trudpPacketQueue *tq) {
 
     trudpPacketQueueData *tqd = NULL;
 
-    teoQueueIterator *it = teoQueueIteratorNew(tq->q);
-    if(it != NULL) {
-        if(teoQueueIteratorNext(it)) {
-            tqd = (trudpPacketQueueData *)
-                    ((teoQueueData *)teoQueueIteratorElement(it))->data;
-        }
-        teoQueueIteratorFree(it);
+    teoQueueIterator it;
+    teoQueueIteratorReset(&it, tq->q);
+
+    if(teoQueueIteratorNext(&it)) {
+        tqd = (trudpPacketQueueData *)
+                ((teoQueueData *)teoQueueIteratorElement(&it))->data;
     }
 
     return tqd;
@@ -216,20 +219,17 @@ trudpPacketQueueData *trudpPacketQueueFindByTime(trudpPacketQueue *tq,
 
     trudpPacketQueueData *rv = NULL;
 
-    teoQueueIterator *it = teoQueueIteratorNew(tq->q);
-    if(it != NULL) {
+    teoQueueIterator it;
+    teoQueueIteratorReset(&it, tq->q);
 
-        while(teoQueueIteratorNext(it)) {
+    while(teoQueueIteratorNext(&it)) {
+        trudpPacketQueueData *tqd = (trudpPacketQueueData *)
+                ((teoQueueData *)teoQueueIteratorElement(&it))->data;
 
-            trudpPacketQueueData *tqd = (trudpPacketQueueData *)
-                    ((teoQueueData *)teoQueueIteratorElement(it))->data;
-
-            if(tqd->expected_time <= t) {
-                rv = tqd;
-                break;
-            }
+        if(tqd->expected_time <= t) {
+            rv = tqd;
+            break;
         }
-        teoQueueIteratorFree(it);
     }
 
     return rv;
@@ -273,4 +273,3 @@ static trudpPacketQueueData *_trudpPacketQueueAddTime(trudpPacketQueue *tq,
     return trudpPacketQueueAdd(tq, packet, packet_length, expected_time);
 }
 #endif
-

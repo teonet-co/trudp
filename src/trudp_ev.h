@@ -29,11 +29,12 @@
  * Created on July 27, 2016, 11:11 AM
  */
 
-#ifdef USE_LIBEV
-
 #ifndef TRUDP_EV_H
 #define TRUDP_EV_H
 
+#ifdef USE_LIBEV
+
+#include <stdint.h>
 #include <ev.h>
 
 /**
@@ -46,6 +47,7 @@ typedef struct trudpProcessSendQueueData {
     trudpData *td;
     struct ev_loop *loop;
     ev_timer process_send_queue_w;
+    uint64_t deadline;
 
 } trudpProcessSendQueueData;
 
@@ -62,6 +64,6 @@ TRUDP_API void trudpSendQueueCbStart(trudpProcessSendQueueData *psd,
 }
 #endif
 
-#endif /* TRUDP_EV_H */
-
 #endif
+
+#endif /* TRUDP_EV_H */

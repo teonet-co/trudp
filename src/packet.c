@@ -26,20 +26,15 @@
  * TR-UDP Header and Packet functions module
  */
 
-#include <stdint.h>
+#include "packet.h"
+
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
-#include "teobase/platform.h"
+#include "teobase/types.h"
 
-#if defined(TEONET_OS_WINDOWS)
-#include <sys/timeb.h>
-#include <sys/types.h>
-#else
-#include <sys/time.h>
-#endif
-
-#include "packet.h"
+#include "teobase/time.h"
 
 #pragma pack(push)
 #pragma pack(1)
@@ -86,7 +81,7 @@ typedef struct trudpHeader {
 static void _trudpHeaderACKcreate(trudpHeader *out_th, trudpHeader *in_th);
 static void _trudpHeaderACKtoRESETcreate(trudpHeader *out_th,
                                          trudpHeader *in_th);
-static void _trudpHeaderACKtoPINGcreate(trudpHeader *out_th, trudpHeader *in_th,
+static void _trudpHeaderACKtoPINGcreate(trudpPacket* packet, trudpHeader *in_th,
                                         void *data, size_t data_length);
 static uint8_t _trudpHeaderChecksumCalculate(trudpHeader *th);
 static int _trudpHeaderChecksumCheck(trudpHeader *th);
@@ -94,17 +89,18 @@ static inline void _trudpHeaderChecksumSet(trudpHeader *th, uint8_t chk);
 static void _trudpHeaderCreate(trudpHeader *th, uint32_t id,
                                unsigned int message_type, unsigned int channel,
                                uint16_t payload_length, uint32_t timestamp);
-static void _trudpHeaderDATAcreate(trudpHeader *out_th, uint32_t id,
+static void _trudpHeaderDATAcreate(trudpPacket *packet, uint32_t id,
                                    unsigned int channel, void *data,
                                    size_t data_length);
-static void _trudpHeaderPINGcreate(trudpHeader *out_th, uint32_t id,
+static void _trudpHeaderPINGcreate(trudpPacket* packet, uint32_t id,
                                    unsigned int channel, void *data,
                                    size_t data_length);
-static void _trudpHeaderRESETcreate(trudpHeader *out_th, uint32_t id,
+static void _trudpHeaderRESETcreate(trudpPacket* packet, uint32_t id,
                                     unsigned int channel);
-static inline int _trudpPacketGetChannel(void *packet);
-static inline void _trudpPacketSetChannel(void *packet, int channel);
-static inline void _trudpPacketSetType(void *packet, trudpPacketType message_type);
+static inline int _trudpPacketGetChannel(trudpPacket *packet);
+static inline void _trudpPacketSetChannel(trudpPacket *packet, int channel);
+static inline void _trudpPacketSetType(trudpPacket *packet, trudpPacketType message_type);
+static inline trudpHeader* _trudpPacketGetHeader(trudpPacket *packet);
 
 /*****************************************************************************
  *
@@ -134,10 +130,8 @@ static uint8_t _trudpHeaderChecksumCalculate(trudpHeader *th) {
  *
  * @param th
  * @param chk
- * @return
  */
 static inline void _trudpHeaderChecksumSet(trudpHeader *th, uint8_t chk) {
-
   th->checksum = chk;
 }
 
@@ -148,7 +142,6 @@ static inline void _trudpHeaderChecksumSet(trudpHeader *th, uint8_t chk) {
  * @return
  */
 static int _trudpHeaderChecksumCheck(trudpHeader *th) {
-
   return th->checksum == _trudpHeaderChecksumCalculate(th);
 }
 
@@ -161,38 +154,27 @@ static int _trudpHeaderChecksumCheck(trudpHeader *th) {
 /**
  * Get current 32 bit timestamp in microseconds
  *
- * @return
+ * @return Current timestamp in microseconds
  */
 uint64_t teoGetTimestampFull() {
-  int64_t current_time;
-
-#if defined(TEONET_OS_WINDOWS)
-  struct __timeb64 time_value;
-  memset(&time_value, 0, sizeof(time_value));
-
-  _ftime64_s(&time_value);
-
-  current_time = time_value.time * 1000000 + time_value.millitm * 1000;
-#else
-  struct timeval time_value;
-  memset(&time_value, 0, sizeof(time_value));
-
-  gettimeofday(&time_value, 0);
-
-  // Cast to int64_t is needed on 32-bit unix systems.
-  current_time = (int64_t)time_value.tv_sec * 1000000 + time_value.tv_usec;
-#endif
-
-  return current_time;
+  return teotimeGetCurrentTimeUs();
 }
 
 /**
  * Get current 32 bit timestamp in microseconds
  *
- * @return
+ * @return Current timestamp in microseconds trimmed to 32 bits
  */
 uint32_t trudpGetTimestamp() {
-  return (uint32_t)(teoGetTimestampFull() & 0xFFFFFFFF);
+  return (uint32_t)(teotimeGetCurrentTimeUs() & 0xFFFFFFFF);
+}
+
+/**
+ * Get header of trudp packet.
+ */
+
+static inline trudpHeader* _trudpPacketGetHeader(trudpPacket *packet) {
+  return (trudpHeader*)packet;
 }
 
 /**
@@ -224,8 +206,8 @@ static void _trudpHeaderCreate(trudpHeader *th, uint32_t id,
  * @param packet pointer to packet
  *
  */
-void trudpPacketUpdateTimestamp(void *packet) {
-  trudpHeader *th = (trudpHeader *)packet;
+void trudpPacketUpdateTimestamp(trudpPacket *packet) {
+  trudpHeader *th = _trudpPacketGetHeader(packet);
   th->timestamp = trudpGetTimestamp();
   th->checksum = _trudpHeaderChecksumCalculate(th);
 }
@@ -261,60 +243,70 @@ static void _trudpHeaderACKtoRESETcreate(trudpHeader *out_th,
  * @param out_th Output buffer to create ACK header
  * @param in_th Input buffer with received TR-UDP package (header)
  */
-static void _trudpHeaderACKtoPINGcreate(trudpHeader *out_th, trudpHeader *in_th,
+static void _trudpHeaderACKtoPINGcreate(trudpPacket* packet, trudpHeader *in_th,
                                         void *data, size_t data_length) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
 
-  _trudpHeaderCreate(out_th, in_th->id, TRU_ACK | TRU_PING, in_th->channel,
+  _trudpHeaderCreate(packet_header, in_th->id, TRU_ACK | TRU_PING, in_th->channel,
                      in_th->payload_length, in_th->timestamp);
 
-  if (data && data_length)
-    memcpy((char *)out_th + sizeof(trudpHeader), data, data_length);
+  if (data != NULL && data_length != 0) {
+    void* packet_data = trudpPacketGetData(packet);
+    memcpy(packet_data, data, data_length);
+  }
 }
 
 /**
  * Create RESET packages header in buffer
  *
- * @param out_th Output buffer to create RESET package (header)
+ * @param packet Output buffer to create RESET package (header)
  * @param id Packet serial number
  */
-static void _trudpHeaderRESETcreate(trudpHeader *out_th, uint32_t id,
+static void _trudpHeaderRESETcreate(trudpPacket* packet, uint32_t id,
                                     unsigned int channel) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
 
-  _trudpHeaderCreate(out_th, id, TRU_RESET, channel, 0, trudpGetTimestamp());
+  _trudpHeaderCreate(packet_header, id, TRU_RESET, channel, 0, trudpGetTimestamp());
 }
 
 /**
  * Create DATA packages header with data in buffer
  *
- * @param out_th Output buffer to create DATA package (header)
+ * @param packet Output buffer to create DATA package (header)
  * @param id Packet serial number
  */
-static void _trudpHeaderDATAcreate(trudpHeader *out_th, uint32_t id,
+static void _trudpHeaderDATAcreate(trudpPacket* packet, uint32_t id,
                                    unsigned int channel, void *data,
                                    size_t data_length) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
 
-  _trudpHeaderCreate(out_th, id, TRU_DATA, channel, data_length,
+  _trudpHeaderCreate(packet_header, id, TRU_DATA, channel, data_length,
                      trudpGetTimestamp());
 
-  if (data && data_length)
-    memcpy((char *)out_th + sizeof(trudpHeader), data, data_length);
+  if (data != NULL && data_length != 0) {
+    void* packet_data = trudpPacketGetData(packet);
+    memcpy(packet_data, data, data_length);
+  }
 }
 
 /**
  * Create PING packages header with data in buffer
  *
- * @param out_th Output buffer to create PING package (header)
+ * @param packet Output buffer to create PING package (header)
  * @param id Packet serial number
  */
-static void _trudpHeaderPINGcreate(trudpHeader *out_th, uint32_t id,
+static void _trudpHeaderPINGcreate(trudpPacket* packet, uint32_t id,
                                    unsigned int channel, void *data,
                                    size_t data_length) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
 
-  _trudpHeaderCreate(out_th, id, TRU_PING, channel, data_length,
+  _trudpHeaderCreate(packet_header, id, TRU_PING, channel, data_length,
                      trudpGetTimestamp());
 
-  if (data && data_length)
-    memcpy((char *)out_th + sizeof(trudpHeader), data, data_length);
+  if (data != NULL && data_length != 0) {
+    void* packet_data = trudpPacketGetData(packet);
+    memcpy(packet_data, data, data_length);
+  }
 }
 
 /*****************************************************************************
@@ -326,66 +318,81 @@ static void _trudpHeaderPINGcreate(trudpHeader *out_th, uint32_t id,
 /**
  * Check TR-UDP packet (header)
  *
- * @param th Pointer to trudpHeader (to packet)
- * @param packetLength Length of packet with trudp header
+ * @param data Pointer to buffer with received packet
+ * @param packet_length Length of packet with trudp header
  *
  * @return Return true if packet is valid
  *
  */
-int trudpPacketCheck(void *th, size_t packetLength) {
+trudpPacket* trudpPacketCheck(uint8_t* data, size_t packet_length) {
+  if (packet_length < sizeof(trudpHeader)) {
+    return NULL;
+  }
 
-  return (packetLength - sizeof(trudpHeader) ==
-              ((trudpHeader *)th)->payload_length &&
-          _trudpHeaderChecksumCheck(th));
+  trudpPacket* packet = (trudpPacket*)data;
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+
+  if (packet_length - sizeof(trudpHeader) == packet_header->payload_length &&
+      _trudpHeaderChecksumCheck(packet_header)) {
+    return packet;
+  } else {
+    return NULL;
+  }
 }
 
 /**
- * Create ACK package
+ * Create ACK packet
  *
- * @param in_th Pointer to received TR-UDP package (header)
+ * @param packet Pointer to received TR-UDP packet
  *
- * @return Pointer to allocated ACK package, it should be free after use
+ * @return Pointer to allocated ACK packet, it should be free after use
  */
-void *trudpPacketACKcreateNew(void *in_th) {
+trudpPacket* trudpPacketACKcreateNew(trudpPacket* packet) {
+  trudpHeader* in_th = _trudpPacketGetHeader(packet);
 
-  trudpHeader *out_th = (trudpHeader *)malloc(sizeof(trudpHeader));
-  _trudpHeaderACKcreate(out_th, (trudpHeader *)in_th);
+  trudpPacket* ack_packet = (trudpPacket*)malloc(sizeof(trudpHeader));
+  trudpHeader* out_th = _trudpPacketGetHeader(ack_packet);
 
-  return (void *)out_th;
+  _trudpHeaderACKcreate(out_th, in_th);
+
+  return ack_packet;
 }
 
 /**
  * Create ACK to RESET package
  *
- * @param in_th Pointer to received TR-UDP package (header)
+ * @param packet Pointer to received TR-UDP packet (header)
  *
  * @return Pointer to allocated ACK package, it should be free after use
  */
-void *trudpPacketACKtoRESETcreateNew(void *in_th) {
+trudpPacket* trudpPacketACKtoRESETcreateNew(trudpPacket* packet) {
+  trudpHeader* in_th = _trudpPacketGetHeader(packet);
 
-  trudpHeader *out_th = (trudpHeader *)malloc(sizeof(trudpHeader));
-  _trudpHeaderACKtoRESETcreate(out_th, (trudpHeader *)in_th);
+  trudpPacket* ack_packet = (trudpPacket*)malloc(sizeof(trudpHeader));
+  trudpHeader* out_th = _trudpPacketGetHeader(ack_packet);
 
-  return (void *)out_th;
+  _trudpHeaderACKtoRESETcreate(out_th, in_th);
+
+  return ack_packet;
 }
 
 /**
  * Create ACK to PING package
  *
- * @param in_th Pointer to received TR-UDP package (header)
+ * @param packet Pointer to received TR-UDP package (header)
  *
  * @return Pointer to allocated ACK package, it should be free after use
  */
-void *trudpPacketACKtoPINGcreateNew(void *in_th) {
+trudpPacket* trudpPacketACKtoPINGcreateNew(trudpPacket* packet) {
+  size_t data_length = trudpPacketGetDataLength(packet);
+  size_t new_packet_length = sizeof(trudpHeader) + data_length;
 
-  size_t data_length = trudpPacketGetDataLength(in_th);
-  trudpHeader *out_th =
-      (trudpHeader *)malloc(sizeof(trudpHeader) + data_length);
+  trudpPacket* ack_packet = (trudpPacket*)malloc(new_packet_length);
 
-  _trudpHeaderACKtoPINGcreate(out_th, (trudpHeader *)in_th,
-                              trudpPacketGetData(in_th), data_length);
+  _trudpHeaderACKtoPINGcreate(ack_packet, _trudpPacketGetHeader(packet),
+                              trudpPacketGetData(packet), data_length);
 
-  return (void *)out_th;
+  return ack_packet;
 }
 
 /**
@@ -396,12 +403,12 @@ void *trudpPacketACKtoPINGcreateNew(void *in_th) {
  *
  * @return Pointer to allocated RESET package, it should be free after use
  */
-void *trudpPacketRESETcreateNew(uint32_t id, unsigned int channel) {
+trudpPacket* trudpPacketRESETcreateNew(uint32_t id, unsigned int channel) {
+  trudpPacket* packet = (trudpPacket*)malloc(sizeof(trudpHeader));
 
-  trudpHeader *out_th = (trudpHeader *)malloc(sizeof(trudpHeader));
-  _trudpHeaderRESETcreate(out_th, id, channel);
+  _trudpHeaderRESETcreate(packet, id, channel);
 
-  return (void *)out_th;
+  return packet;
 }
 
 /**
@@ -411,20 +418,24 @@ void *trudpPacketRESETcreateNew(uint32_t id, unsigned int channel) {
  * @param channel TR-UDP channel
  * @param data Pointer to package data
  * @param data_length Package data length
- * @param packetLength
+ * @param packet_length Output variable to save packet length. Can be NULL.
  *
  * @return Pointer to allocated and filled DATA package, it should be free
  *         after use
  */
-void *trudpPacketDATAcreateNew(uint32_t id, unsigned int channel, void *data,
-                               size_t data_length, size_t *packetLength) {
+trudpPacket* trudpPacketDATAcreateNew(uint32_t id, unsigned int channel, void *data,
+                               size_t data_length, size_t *packet_length) {
+  size_t new_packet_length = sizeof(trudpHeader) + data_length;
 
-  if (packetLength)
-    *packetLength = sizeof(trudpHeader) + data_length;
-  trudpHeader *out_th = (trudpHeader *)malloc(*packetLength);
-  _trudpHeaderDATAcreate(out_th, id, channel, data, data_length);
+  trudpPacket* packet = (trudpPacket*)malloc(new_packet_length);
 
-  return (void *)out_th;
+  _trudpHeaderDATAcreate(packet, id, channel, data, data_length);
+
+  if (packet_length != NULL) {
+    *packet_length = new_packet_length;
+  }
+
+  return packet;
 }
 
 /**
@@ -433,21 +444,25 @@ void *trudpPacketDATAcreateNew(uint32_t id, unsigned int channel, void *data,
  * @param id Packet ID (last send Id)
  * @param channel TR-UDP cannel
  * @param data Pointer to packet data
- * @param data_length Packet data length
- * @param packetLength [out]
+ * @param data_length [in] Packet data length
+ * @param packet_length [out] Length in bytes of created packet.
  *
  * @return Pointer to allocated and filled DATA package, it should be free
  *         after use
  */
-void *trudpPacketPINGcreateNew(uint32_t id, unsigned int channel, void *data,
-                               size_t data_length, size_t *packetLength) {
+trudpPacket* trudpPacketPINGcreateNew(uint32_t id, unsigned int channel, void *data,
+                               size_t data_length, size_t *packet_length) {
+  size_t new_packet_length = sizeof(trudpHeader) + data_length;
 
-  if (packetLength)
-    *packetLength = sizeof(trudpHeader) + data_length;
-  trudpHeader *out_th = (trudpHeader *)malloc(*packetLength);
-  _trudpHeaderPINGcreate(out_th, id, channel, data, data_length);
+  trudpPacket* packet = (trudpPacket*)malloc(new_packet_length);
 
-  return (void *)out_th;
+  _trudpHeaderPINGcreate(packet, id, channel, data, data_length);
+
+  if (packet_length != NULL) {
+    *packet_length = new_packet_length;
+  }
+
+  return packet;
 }
 
 /**
@@ -468,9 +483,9 @@ size_t trudpPacketRESETlength() { return sizeof(trudpHeader); }
  * Free packet created with functions trudpHeaderDATAcreateNew,
  * trudpHeaderACKcreateNew or trudpHeaderRESETcreateNew
  *
- * @param in_th
+ * @param packet Pointer to packet
  */
-void trudpPacketCreatedFree(void *in_th) { free(in_th); }
+void trudpPacketCreatedFree(trudpPacket* packet) { free(packet); }
 
 /**
  * Get packet Id
@@ -478,7 +493,10 @@ void trudpPacketCreatedFree(void *in_th) { free(in_th); }
  * @param packet Pointer to packet
  * @return Packet Id
  */
-uint32_t trudpPacketGetId(void *packet) { return ((trudpHeader *)packet)->id; }
+uint32_t trudpPacketGetId(trudpPacket *packet) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+  return packet_header->id;
+}
 
 /**
  * Get channel number
@@ -486,9 +504,9 @@ uint32_t trudpPacketGetId(void *packet) { return ((trudpHeader *)packet)->id; }
  * @param packet Pointer to packet
  * @return Packet Id
  */
-static inline int _trudpPacketGetChannel(void *packet) {
-
-  return ((trudpHeader *)packet)->channel;
+static inline int _trudpPacketGetChannel(trudpPacket *packet) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+  return packet_header->channel;
 }
 
 /**
@@ -496,11 +514,10 @@ static inline int _trudpPacketGetChannel(void *packet) {
  *
  * @param packet Pointer to packet
  * @param channel Channel number
- * @return Packet Id
  */
-static inline void _trudpPacketSetChannel(void *packet, int channel) {
-
-  ((trudpHeader *)packet)->channel = channel;
+static inline void _trudpPacketSetChannel(trudpPacket *packet, int channel) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+  packet_header->channel = channel;
 }
 
 /**
@@ -509,20 +526,8 @@ static inline void _trudpPacketSetChannel(void *packet, int channel) {
  * @param packet Pointer to packet
  * @return Pointer to packet data
  */
-void *trudpPacketGetData(void *packet) {
-
+void *trudpPacketGetData(trudpPacket *packet) {
   return (char *)packet + sizeof(trudpHeader);
-}
-
-/**
- * Get pointer to packet from it's data
- *
- * @param data Pointer to packet data
- * @return Pointer to packet
- */
-void *trudpPacketGetPacket(void *data) {
-
-  return (char *)data - sizeof(trudpHeader);
 }
 
 /**
@@ -531,9 +536,9 @@ void *trudpPacketGetPacket(void *data) {
  * @param packet Pointer to packet
  * @return Payload length defines the number of bytes in the message payload
  */
-uint16_t trudpPacketGetDataLength(void *packet) {
-
-  return ((trudpHeader *)packet)->payload_length;
+uint16_t trudpPacketGetDataLength(trudpPacket *packet) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+  return packet_header->payload_length;
 }
 
 /**
@@ -542,7 +547,7 @@ uint16_t trudpPacketGetDataLength(void *packet) {
  * @param packet Pointer to packet
  * @return Payload length defines the number of bytes in the message payload
  */
-size_t trudpPacketGetHeaderLength(void *packet) { return sizeof(trudpHeader); }
+size_t trudpPacketGetHeaderLength(trudpPacket *packet) { return sizeof(trudpHeader); }
 
 /**
  * Get packet length
@@ -550,9 +555,8 @@ size_t trudpPacketGetHeaderLength(void *packet) { return sizeof(trudpHeader); }
  * @param packet Pointer to packet
  * @return Packet length
  */
-size_t trudpPacketGetPacketLength(void *packet) {
-
-  return trudpPacketGetDataLength(packet) + trudpPacketGetHeaderLength(packet);
+size_t trudpPacketGetPacketLength(trudpPacket* packet) {
+  return trudpPacketGetDataLength(packet) + sizeof(trudpHeader);
 }
 
 /**
@@ -562,20 +566,20 @@ size_t trudpPacketGetPacketLength(void *packet) {
  * @return Message type could be of type:
  *  DATA(0x0), ACK(0x1), RESET(0x2), ACK_RESET(0x3), PING(0x4), ACK_PING(0x5)
  */
-trudpPacketType trudpPacketGetType(void *packet) {
-
-  return ((trudpHeader *)packet)->message_type;
+trudpPacketType trudpPacketGetType(trudpPacket *packet) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+  return packet_header->message_type;
 }
 
 /**
  * Set packet data type
  *
  * @param packet Pointer to packet
- * @param message_type
+ * @param message_type Type of packet to set in packet header
  */
-static inline void _trudpPacketSetType(void *packet, trudpPacketType message_type) {
-
-    ((trudpHeader *)packet)->message_type = message_type;
+static inline void _trudpPacketSetType(trudpPacket *packet, trudpPacketType message_type) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+  packet_header->message_type = message_type;
 }
 
 /**
@@ -584,7 +588,33 @@ static inline void _trudpPacketSetType(void *packet, trudpPacketType message_typ
  * @param packet Pointer to packet
  * @return Timestamp (32 byte) contains sending time of DATA and RESET messages
  */
-uint32_t trudpPacketGetTimestamp(void *packet) {
+uint32_t trudpPacketGetTimestamp(trudpPacket *packet) {
+  trudpHeader* packet_header = _trudpPacketGetHeader(packet);
+  return packet_header->timestamp;
+}
 
-  return ((trudpHeader *)packet)->timestamp;
+void trudpPacketHeaderDump(char *buffer, size_t buffer_len, trudpPacket *packet) {
+    trudpHeader *header = _trudpPacketGetHeader(packet);
+    snprintf(buffer, buffer_len,
+             "checksum=%u, version=%u, message_type=%s (%u), channel=%u, "
+             "payload_length=%u, id=%u, timestamp=%u\n",
+             (uint32_t)header->checksum, (uint32_t)header->version,
+             STRING_trudpPacketType((trudpPacketType)header->message_type),
+             (uint32_t)header->message_type, (uint32_t)header->channel,
+             (uint32_t)header->payload_length, (uint32_t)header->id,
+             (uint32_t)header->timestamp
+    );
+}
+
+const char *STRING_trudpPacketType(trudpPacketType value) {
+    switch (value) {
+    case TRU_DATA: return "TRU_DATA";
+    case TRU_ACK: return "TRU_ACK";
+    case TRU_RESET: return "TRU_RESET";
+    case TRU_ACK_TRU_RESET: return "TRU_ACK_TRU_RESET";
+    case TRU_PING: return "TRU_PING";
+    case TRU_ACK_PING: return "TRU_ACK_PING";
+    default: break;
+    }
+    return "INVALID trudpPacketType";
 }

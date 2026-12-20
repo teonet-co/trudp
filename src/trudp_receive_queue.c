@@ -46,10 +46,7 @@ trudpReceiveQueue *trudpReceiveQueueNew() {
  */
 
 void trudpReceiveQueueDestroy(trudpReceiveQueue *rq) {
-    if(rq) {
-        teoQueueDestroy(rq->q);
-        free(rq);
-    }
+    trudpPacketQueueDestroy((trudpPacketQueue *)rq);
 }
 
 /**
@@ -118,5 +115,3 @@ trudpReceiveQueueData *trudpReceiveQueueFindById(trudpReceiveQueue *sq,
         uint32_t id) {
     return trudpPacketQueueFindById(sq, id);
 }
-
-

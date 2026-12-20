@@ -28,6 +28,9 @@
  */
 
 #include "trudp_send_queue.h"
+
+#include "teobase/types.h"
+
 /**
  * Create new Send queue
  *
@@ -85,7 +88,37 @@ size_t trudpSendQueueSize(trudpSendQueue *sq) {
 trudpSendQueueData *trudpSendQueueAdd(trudpSendQueue *sq, void *packet,
         size_t packet_length, uint64_t expected_time) {
 
-    return trudpPacketQueueAdd(sq, packet, packet_length, expected_time);
+    trudpSendQueueData *item = trudpPacketQueueAdd(sq, packet, packet_length, expected_time);
+    trudpSendQueueReschedule(sq, item, expected_time);
+    return item;
+}
+
+// Keep the bounded send window ordered by deadline, even when the RTT drops.
+// Relink the existing node so the packet ID index remains valid.
+void trudpSendQueueReschedule(trudpSendQueue *sq, trudpSendQueueData *packet,
+                              uint64_t expected_time) {
+    teoQueue *q = sq->q;
+    teoQueueData *node = trudpPacketQueueDataToQueueData(packet);
+    packet->expected_time = expected_time;
+    if (node == q->last && (!node->prev ||
+        ((trudpSendQueueData *)node->prev->data)->expected_time <= expected_time))
+        return;
+
+    teoQueueRemove(q, node);
+    teoQueueData *prev = q->last;
+    while (prev && ((trudpSendQueueData *)prev->data)->expected_time > expected_time)
+        prev = prev->prev;
+
+    if (prev == q->last) {
+        teoQueuePut(q, node);
+    } else {
+        node->prev = prev;
+        node->next = prev ? prev->next : q->first;
+        node->next->prev = node;
+        if (prev) prev->next = node;
+        else q->first = node;
+        ++q->length;
+    }
 }
 
 /**
@@ -130,8 +163,8 @@ trudpSendQueueData *trudpSendQueueGetFirst(trudpSendQueue *sq) {
 /**
  * Get send queue timeout
  *
- * @param sc Pointer to trudpSendQueue
- * @param ts Current time
+ * @param sq Pointer to trudpSendQueue
+ * @param current_t Current time
  *
  * @return Send queue timeout (may by 0) or UINT32_MAX if send queue is empty
  */
@@ -145,4 +178,15 @@ uint32_t trudpSendQueueGetTimeout(trudpSendQueue *sq, uint64_t current_t) {
     }
 
     return timeout_sq;
+}
+
+uint64_t trudpSendQueueGetExpectedTime(trudpSendQueue *sq) {
+        // Get sendQueue timeout
+    uint64_t channel_expected_time = UINT64_MAX;
+    if(sq->q->first) {
+        trudpPacketQueueData *pqd = (trudpPacketQueueData *) sq->q->first->data;
+        channel_expected_time = pqd->expected_time;
+    }
+
+    return channel_expected_time;
 }

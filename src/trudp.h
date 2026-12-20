@@ -27,7 +27,10 @@
 #ifndef TR_UDP_H
 #define TR_UDP_H
 
+#include "teobase/types.h"
+
 #include "teoccl/map.h"
+
 #include "packet_queue.h"
 #include "write_queue.h"
 #include "packet.h"
@@ -40,12 +43,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/**
- * Get pointer to trudpData from trudpChannelData
- */
-#define TD(tcd) ((trudpData*)tcd->td)
-#define TD_P(td) ((trudpData*)td)
 
 /**
  * Data received/send callback
@@ -155,20 +152,20 @@ typedef enum trudpEvent {
      */
     PROCESS_RECEIVE,
 
-    /** Process received not TR-UDP data
-     * @param tcd Pointer to trudpData
-     * @param data Pointer to receive buffer
-     * @param data_length Receive buffer length
-     * @param user_data NULL
-     */
-    PROCESS_RECEIVE_NO_TRUDP,
-
     /** Process send data
      * @param data Pointer to send data
      * @param data_length Length of send
      * @param user_data NULL
      */
-    PROCESS_SEND
+    PROCESS_SEND = 13, // Keep event 12 reserved for binary compatibility.
+
+    /**
+     * Got not TR-UDP DATA
+     * @param data Pointer to data
+     * @param data_length Length of data
+     * @param user_data NULL
+     */
+    GOT_DATA_NO_TRUDP
 
 } trudpEvent;
 
@@ -195,13 +192,24 @@ typedef struct trudpStatData {
 
 } trudpStatData;
 
+// One stable allocation per channel. The map can move its values on resize.
+typedef struct trudpSendTimer {
+    uint64_t deadline;
+    size_t index; // SIZE_MAX when the channel has no packets in flight
+    size_t key_length;
+    char key[];
+} trudpSendTimer;
+
 /**
  * Trudp Data Structure
  */
 typedef struct trudpData {
 
-    uint32_t trudp_data_label[2]; ///< Labele to distinguish trudpData and trudpChannelData
     teoMap *map; ///< Channels map (key: ip:port:channel)
+
+    uint64_t expected_max_time;
+    char *channel_key;
+
     void* psq_data; ///< Send queue process data (used in external event loop)
     void* user_data; ///< User data
     int port; ///< Port
@@ -216,17 +224,24 @@ typedef struct trudpData {
 
     size_t writeQueueIdx;
 
+    teoQueue *activity; // owns the timers, least recently active first
+    trudpSendTimer **sendHeap;
+    size_t sendHeapSize;
+    size_t sendHeapCapacity;
+
 } trudpData;
 
 TRUDP_API trudpData *trudpInit(int fd, int port, trudpEventCb event_cb,
             void *user_data);
 TRUDP_API void trudpDestroy(trudpData* td);
-TRUDP_API void trudpSendEvent(void *t_pointer, int event, void *data,
+TRUDP_API void trudpChannelSendEvent(trudpChannelData* tcd, int event, void *data,
+            size_t data_length, void *reserved);
+TRUDP_API void trudpSendEvent(trudpData* td, int event, void *data,
             size_t data_length, void *reserved);
 TRUDP_API trudpChannelData *trudpGetChannelCreate(trudpData *td,
-            __CONST_SOCKADDR_ARG addr, int channel);
+            __CONST_SOCKADDR_ARG addr, socklen_t addr_len, int channel);
 TRUDP_API size_t trudpProcessKeepConnection(trudpData *td);
-TRUDP_API void trudpProcessReceived(trudpData *td, void *data, size_t data_length);
+TRUDP_API void trudpProcessReceived(trudpData* td, uint8_t* data, size_t data_length);
 TRUDP_API size_t trudpSendDataToAll(trudpData *td, void *data, size_t data_length);
 TRUDP_API void trudpSendResetAll(trudpData *td);
 TRUDP_API uint32_t trudpGetSendQueueTimeout(trudpData *td, uint64_t ts);
@@ -234,17 +249,20 @@ TRUDP_API size_t trudpGetWriteQueueSize(trudpData *td);
 TRUDP_API int trudpProcessSendQueue(trudpData *td, uint64_t *next_et);
 TRUDP_API size_t trudpProcessWriteQueue(trudpData *td);
 
-TRUDP_API void trudpChannelDestroyAddr(trudpData *td, char *addr, int port,
+TRUDP_API void trudpChannelDestroyAddr(trudpData *td, const char *addr, int port,
   int channel);
-TRUDP_API trudpChannelData *trudpGetChannelAddr(trudpData *td, char *addr, int port,
+TRUDP_API trudpChannelData *trudpGetChannelAddr(trudpData *td, const char *addr, int port,
         int channel);
+TRUDP_API void trudpChannelDestroyChannel(trudpData *td, trudpChannelData *tcd);
 TRUDP_API void trudpChannelDestroyAll(trudpData *td);
-TRUDP_API trudpChannelData *trudpGetChannel(trudpData *td, __CONST_SOCKADDR_ARG addr,
+TRUDP_API trudpChannelData *trudpGetChannel(trudpData *td, __CONST_SOCKADDR_ARG addr, socklen_t addr_len,
         int channel);
 
-void *trudpSendEventGotData(void *t_pointer, void *packet,
-          size_t *data_length);
-TRUDP_API int trudpIsPacketPing(void *data, size_t packet_length);
+TRUDP_INTERNAL int trudpChannelResendDue(trudpChannelData *tcd, uint64_t ts);
+TRUDP_INTERNAL int trudpProcessSendQueueAt(trudpData *td, uint64_t ts, uint64_t *next_et);
+TRUDP_INTERNAL void trudpUpdateSendTimer(trudpChannelData *tcd);
+TRUDP_INTERNAL void trudpChannelSendEventGotData(trudpChannelData *tcd, trudpPacket *packet);
+TRUDP_API bool trudpIsPacketPing(uint8_t* data, size_t packet_length);
 
 const char * STRING_trudpEvent(trudpEvent val);
 

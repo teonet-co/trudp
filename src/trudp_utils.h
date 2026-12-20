@@ -30,18 +30,19 @@
 #ifndef TRUDP_UTILS_H
 #define TRUDP_UTILS_H
 
-#include <stddef.h>
 #include <time.h>
 
 #if defined(__linux__)
 #include <sys/time.h>
 #endif
 
+#include "teobase/types.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-char *trudpMakeKey(char *addr, int port, int channel, size_t *key_length);
+const char *trudpMakeKey(const char *addr, int port, int channel, size_t *key_length);
 char *formatMessage(const char *fmt, ...);
 char *sformatMessage(char *str_to_free, const char *fmt, ...);
 struct timeval *usecToTv(struct timeval *tv, uint32_t usec);

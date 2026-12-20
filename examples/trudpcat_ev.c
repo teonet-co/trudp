@@ -39,6 +39,9 @@
 
 // C11 present
 #if __STDC_VERSION__ >= 201112L
+#ifdef __APPLE__
+#define __useconds_t useconds_t
+#endif
 extern int usleep (__useconds_t __useconds);
 #endif
 #include "snake.h"
@@ -179,18 +182,18 @@ static void debug(char *fmt, ...)
  *
  * @param td Pointer to trudpData
  */
-static void showStatistic(trudpData *td, options *o, void *user_data) {
-    
-    if(o->show_statistic) {
+static void showStatistic(trudpData *td, options *opts, void *user_data) {
+
+    if(opts->show_statistic) {
         cls();
-        char *stat_str = ksnTRUDPstatShowStr(td, o->show_statistic_page);
+        char *stat_str = ksnTRUDPstatShowStr(td, opts->show_statistic_page);
         if(stat_str) {
             puts(stat_str);
             free(stat_str);
         }
     }
 
-    else if(o->show_send_queue) {
+    else if(opts->show_send_queue) {
         trudpChannelData *tcd = (trudpChannelData*)teoMapGetFirst(td->map, 0);
         if(tcd != (void*)-1) {
 
@@ -211,8 +214,8 @@ static void showStatistic(trudpData *td, options *o, void *user_data) {
         else { cls(); puts("Queues have not been created..."); }
     }
 
-    else if(o->show_snake) {
-        //if(!run_snake()) o->show_snake = 0;
+    else if(opts->show_snake) {
+        //if(!run_snake()) opts->show_snake = 0;
     }
 
     // Check key !!!
@@ -222,13 +225,13 @@ static void showStatistic(trudpData *td, options *o, void *user_data) {
 
         switch(ch) {
             // Show Debug
-            case 'd': o->debug  = !o->debug; break;
+            case 'd': opts->debug  = !opts->debug; break;
             // Show Statistic
-            case 'S': o->show_statistic  = !o->show_statistic;  o->show_send_queue = 0; o->show_snake = 0; break;
+            case 'S': opts->show_statistic  = !opts->show_statistic;  opts->show_send_queue = 0; opts->show_snake = 0; break;
             // Show Queues
-            case 'Q': o->show_send_queue = !o->show_send_queue; o->show_statistic = 0; o->show_snake = 0;  break;
+            case 'Q': opts->show_send_queue = !opts->show_send_queue; opts->show_statistic = 0; opts->show_snake = 0;  break;
             // Show Snake game
-            case 's': o->show_snake = !o->show_snake;           o->show_send_queue = 0; o->show_statistic = 0; break;
+            case 's': opts->show_snake = !opts->show_snake;           opts->show_send_queue = 0; opts->show_statistic = 0; break;
             #if USE_LIBEV
             // Quit application
             case 'q': ev_break(user_data, EVBREAK_ALL);         break;
@@ -236,10 +239,10 @@ static void showStatistic(trudpData *td, options *o, void *user_data) {
             // Send reset to all connected
             case 'r': trudpSendResetAll(td);                    break;
             // Don't send data
-            case 'x': o->dont_send_data = !o->dont_send_data;   break;
+            case 'x': opts->dont_send_data = !opts->dont_send_data;   break;
             // Statistic Pages
-            case 'n': case 'N': if(o->show_statistic && o->show_statistic_page < teoMapSize(td->map)/NUMBER_CHANNELS_IN_CLI_PAGE -1 + (teoMapSize(td->map)%NUMBER_CHANNELS_IN_CLI_PAGE & 1) ) o->show_statistic_page++; break;
-            case 'p': case 'P': if(o->show_statistic && o->show_statistic_page) o->show_statistic_page--; break;
+            case 'n': case 'N': if(opts->show_statistic && opts->show_statistic_page < teoMapSize(td->map)/NUMBER_CHANNELS_IN_CLI_PAGE -1 + (teoMapSize(td->map)%NUMBER_CHANNELS_IN_CLI_PAGE & 1) ) opts->show_statistic_page++; break;
+            case 'p': case 'P': if(opts->show_statistic && opts->show_statistic_page) opts->show_statistic_page--; break;
         }
     }
 }
@@ -265,8 +268,7 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param user_data NULL
         case CONNECTED: {
 
-            char *key = trudpChannelMakeKey(tcd);
-            fprintf(stderr, "Connect channel %s\n", key);
+            fprintf(stderr, "Connect channel %s\n", tcd->channel_key);
 
         } break;
 
@@ -275,18 +277,17 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param data Last packet received
         // @param user_data NULL
         case DISCONNECTED: {
-                        
-            char *key = trudpChannelMakeKey(tcd);
+
             if(data_length == sizeof(uint32_t)) {
                 uint32_t last_received = *(uint32_t*)data;
                 fprintf(stderr,
                     "Disconnect channel %s, last received: %.6f sec\n",
-                    key, last_received / 1000000.0);
+                    tcd->channel_key, last_received / 1000000.0);
                 trudpChannelDestroy(tcd);
             }
             else {
                 fprintf(stderr,
-                    "Disconnected channel %s\n", key);
+                    "Disconnected channel %s\n", tcd->channel_key);
             }
 
             connected_flag = 0;
@@ -298,10 +299,9 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param user_data NULL
         case GOT_RESET: {
 
-            char *key = trudpChannelMakeKey(tcd);
             fprintf(stderr,
               "Got TRU_RESET packet from channel %s\n",
-              key);
+              tcd->channel_key);
 
         } break;
 
@@ -310,29 +310,26 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param user_data NULL
         case SEND_RESET: {
 
-
-            char *key = trudpChannelMakeKey(tcd);
-            
             if(!data)
                 fprintf(stderr,
                   "Send reset: "
                   "to channel %s\n",
-                  key);
+                  tcd->channel_key);
 
             else {
-            
+
                 uint32_t id = (data_length == sizeof(uint32_t)) ? *(uint32_t*)data:0;
 
                 if(!id)
                     fprintf(stderr,
                       "Send reset: "
                       "Not expected packet with id = 0 received from channel %s\n",
-                      key);
+                      tcd->channel_key);
                 else
                     fprintf(stderr,
                       "Send reset: "
                       "High send packet number (%d) at channel %s\n",
-                      id, key);
+                      id, tcd->channel_key);
                 }
 
         } break;
@@ -342,8 +339,7 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param user_data NULL
         case GOT_ACK_RESET: {
 
-            char *key = trudpChannelMakeKey(tcd);
-            fprintf(stderr, "Got ACK to RESET packet at channel %s\n", key);
+            fprintf(stderr, "Got ACK to RESET packet at channel %s\n", tcd->channel_key);
 
         } break;
 
@@ -352,10 +348,9 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param user_data NULL
         case GOT_ACK_PING: {
 
-            char *key = trudpChannelMakeKey(tcd);
             fprintf(stderr,
               "Got ACK to PING packet at channel %s, data: %s, %.3f(%.3f) ms\n",
-              key, (char*)data,
+              tcd->channel_key, (char*)data,
               (tcd->triptime)/1000.0, (tcd->triptimeMiddle)/1000.0);
 
         } break;
@@ -365,10 +360,9 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param user_data NULL
         case GOT_PING: {
 
-            char *key = trudpChannelMakeKey(tcd);
             fprintf(stderr,
               "Got PING packet at channel %s, data: %s\n",
-              key, (char*)data);
+              tcd->channel_key, (char*)data);
 
         } break;
 
@@ -378,10 +372,9 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param user_data NULL
         case GOT_ACK: {
 
-            char *key = trudpChannelMakeKey(tcd);
             debug("got ACK id=%u at channel %s, %.3f(%.3f) ms\n",
                   trudpPacketGetId(data/*trudpPacketGetPacket(data)*/),
-                  key, (tcd->triptime)/1000.0, (tcd->triptimeMiddle)/1000.0);
+                  tcd->channel_key, (tcd->triptime)/1000.0, (tcd->triptimeMiddle)/1000.0);
 
             #if USE_LIBEV
             // trudp_start_send_queue_cb(&psd, 0);
@@ -394,54 +387,55 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
         // @param data_length Length of data
         // @param user_data NULL
         case GOT_DATA: {
+            trudpPacket* packet = (trudpPacket*)data;
 
-            char *key = trudpChannelMakeKey(tcd);
-            debug("got %d byte data at channel %s, id=%u: ", 
-                trudpPacketGetPacketLength(trudpPacketGetPacket(data))/*(int)data_length*/,
-                key, trudpPacketGetId(trudpPacketGetPacket(data)));
+            debug("got %u byte data at channel %s, id=%u: ",
+                (uint32_t)trudpPacketGetPacketLength(packet)/*(int)data_length*/,
+                tcd->channel_key, trudpPacketGetId(packet));
 
             if(!o.show_statistic && !o.show_send_queue && !o.show_snake) {
                 if(o.debug) {
                     printf("#%u at %.3f, cannel %s [%.3f(%.3f) ms] ",
                            tcd->receiveExpectedId,
                            (double)trudpGetTimestamp() / 1000.0,
-                           key, 
+                           tcd->channel_key,
                            (double)tcd->triptime / 1000.0,
                            (double)tcd->triptimeMiddle / 1000.0);
 
-                    printf("%s\n",(char*)data);
+                    void* packet_data = trudpPacketGetData(packet);
+                    printf("%s\n", (char*)packet_data);
                 }
             }
             else {
                 // Show statistic window
-                //showStatistic(TD(tcd));
+                //showStatistic(tcd->td);
             }
             debug("\n");
 
         } break;
-        
+
         // Process received data
         // @param tcd Pointer to trudpData
         // @param data Pointer to receive buffer
         // @param data_length Receive buffer length
         // @param user_data NULL
         case PROCESS_RECEIVE: {
-            
+
             trudpData *td = (trudpData *)tcd;
             trudpProcessReceived(td, data, data_length);
-                        
+
         } break;
-        
+
         // Process send data
         // @param data Pointer to send data
         // @param data_length Length of send
         // @param user_data NULL
         case PROCESS_SEND: {
-        
-            //if(isWritable(TD(tcd)->fd, timeout) > 0) {
+
+            //if(isWritable(tcd->td->fd, timeout) > 0) {
             // Send to UDP
-            trudpUdpSendto(TD(tcd)->fd, data, data_length,
-                    (__CONST_SOCKADDR_ARG) &tcd->remaddr, sizeof(tcd->remaddr));
+            trudpUdpSendto(tcd->td->fd, data, data_length,
+                    (__CONST_SOCKADDR_ARG) &tcd->remaddr, tcd->addrlen);
             //}
 
             // Debug message
@@ -449,7 +443,7 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
 
                 int port,type;
                 uint32_t id = trudpPacketGetId(data);
-                char *addr = trudpUdpGetAddr((__CONST_SOCKADDR_ARG)&tcd->remaddr, &port);
+                const char *addr = trudpUdpGetAddr((__CONST_SOCKADDR_ARG)&tcd->remaddr, tcd->addrlen, &port);
                 if(!(type = trudpPacketGetType(data))) {
                     debug("send %d bytes, id=%u, to %s:%d, %.3f(%.3f) ms\n",
                         (int)data_length, id, addr, port,
@@ -457,7 +451,7 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
                 }
                 else {
                     debug("send %d bytes %s id=%u, to %s:%d\n",
-                        (int)data_length, 
+                        (int)data_length,
                         type == 1 ? "ACK" :
                         type == 2 ? "RESET" :
                         type == 3 ? "ACK to RESET" :
@@ -469,7 +463,7 @@ static void eventCb(void *tcd_pointer, int event, void *data, size_t data_length
             #if USE_LIBEV
             trudpSendQueueCbStart(&psd, 0);
             #endif
-            
+
         } break;
 
         default: break;
@@ -698,9 +692,8 @@ static void network_select_loop(trudpData *td, int timeout) {
 
             // Process received packet
             if(recvlen > 0) {
-                size_t data_length;
-                trudpChannelData *tcd = trudpGetChannelCreate(td, (__SOCKADDR_ARG)&remaddr, 0);
-                trudpChannelProcessReceivedPacket(tcd, buffer, recvlen, &data_length);
+                trudpChannelData *tcd = trudpGetChannelCreate(td, (__SOCKADDR_ARG)&remaddr, addr_len, 0);
+                trudpChannelProcessReceivedPacket(tcd, buffer, recvlen);
             }
         }
 
@@ -731,9 +724,8 @@ static void network_loop(trudpData *td) {
 
     // Process received packet
     if(recvlen > 0) {
-        size_t data_length;
-        trudpChannelData *tcd = trudpGetChannelCreate(td, (__SOCKADDR_ARG)&remaddr, 0);
-        trudpChannelProcessReceivedPacket(tcd, buffer, recvlen, &data_length);
+        trudpChannelData *tcd = trudpGetChannelCreate(td, (__SOCKADDR_ARG)&remaddr, addr_len, 0);
+        trudpChannelProcessReceivedPacket(tcd, buffer, recvlen);
     }
 
     // Process send queue
@@ -846,6 +838,7 @@ int main(int argc, char** argv) {
     // 0) Bind UDP port and get FD (start listening at port)
     int port = atoi(o.local_port);
     int fd = trudpUdpBindRaw(&port, 1);
+
     if(fd <= 0) die("Can't bind UDP port ...\n");
     else fprintf(stderr, "Start listening at port %d\n", port);
 

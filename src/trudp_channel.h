@@ -32,10 +32,9 @@
 #ifndef TRUDP_CHANNEL_H
 #define TRUDP_CHANNEL_H
 
-#include <stdint.h>
-#include <stddef.h>
+#include "teobase/platform.h" // For TEONET_OS_x
 
-#if defined(HAVE_MINGW) || defined(_WIN32)
+#if defined(TEONET_OS_WINDOWS)
 
 #define WIN32_LEAN_AND_MEAN
 // TODO: Stop using deprecated functions and remove this define.
@@ -43,23 +42,16 @@
 #include <winsock2.h>
 typedef int socklen_t;
 
-# define __SOCKADDR_ARG		struct sockaddr *__restrict
-# define __CONST_SOCKADDR_ARG	const struct sockaddr *
-
-#ifndef _SSIZE_T_DEFINED
-#ifdef  _WIN64
-typedef unsigned __int64    ssize_t;
-#else
-typedef _W64 unsigned int   ssize_t;
-#endif
-#define _SSIZE_T_DEFINED
-#endif
+# define __SOCKADDR_ARG struct sockaddr *__restrict
+# define __CONST_SOCKADDR_ARG const struct sockaddr *
 
 #else
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #endif
+
+#include "teobase/types.h"
 
 #include "trudp_api.h"
 #include "trudp_const.h"
@@ -75,7 +67,7 @@ typedef _W64 unsigned int   ssize_t;
 typedef struct trudpLast10_data {
 
     uint32_t triptime; ///< Packet triptime
-    uint32_t size_b; ///< Size of backet in bites
+    uint32_t size_b; ///< Size of packet in bytes
     uint32_t ts; ///< Packet time
 
 } trudpLast10_data;
@@ -115,6 +107,9 @@ typedef struct trudpStatChannelData {
 
 } trudpStatChannelData;
 
+// Forward declare trudpData to use it in trudpChannelData.
+struct trudpData;
+
 /**
  * TR-UDP channel Data Structure
  */
@@ -129,16 +124,17 @@ typedef struct trudpChannelData {
 
     trudpWriteQueue *writeQueue; ///< Pointer to write queue trudpWriteQueue
 
-    uint32_t receiveExpectedId; ///< Ecpected recive Id
-    trudpReceiveQueue *receiveQueue; ///< Pointer to recive queue trudpReceiveQueue
+    uint32_t receiveExpectedId; ///< Expected receive Id
+    trudpReceiveQueue *receiveQueue; ///< Pointer to receive queue trudpReceiveQueue
     int outrunning_cnt; ///< Receive queue outrunning count
     uint64_t lastReceived; ///< Last received time
+    bool zero_tolerance_f;           ///< behave tolerant to init packets
 
     // Link to parent trudpData
-    void *td; ///< Pointer to trudpData
+    struct trudpData *td; ///< Pointer to trudpData
 
     // UDP connection depended variables
-    struct sockaddr_in remaddr; ///< Remote address
+    struct sockaddr_storage remaddr; ///< Remote address
     socklen_t addrlen;          ///< Remote address length
     int connected_f;            ///< Connected (remote address valid)
     int channel;                ///< TR-UDP channel
@@ -154,6 +150,11 @@ typedef struct trudpChannelData {
     size_t read_buffer_size;
     size_t last_packet_ptr;
 
+    // Cached channel unique string key
+    char *channel_key;
+    size_t channel_key_length;
+    teoQueueData *activity; // stable trudpSendTimer and channel key
+
 } trudpChannelData;
 
 #ifdef __cplusplus
@@ -161,9 +162,9 @@ extern "C" {
 #endif
 
 TRUDP_API void trudpChannelDestroy(trudpChannelData *tcd);
-TRUDP_API char *trudpChannelMakeKey(trudpChannelData *tcd);
-TRUDP_API trudpChannelData *trudpChannelNew(void *td, char *remote_address,
-        int remote_port_i, int channel);
+TRUDP_API const char *trudpChannelMakeKey(trudpChannelData *tcd);
+TRUDP_API trudpChannelData *trudpChannelNew(struct trudpData *td,
+        const char *remote_address, int remote_port_i, int channel);
 TRUDP_API size_t trudpChannelSendData(trudpChannelData *tcd, void *data,
   size_t data_length);
 TRUDP_API void trudpChannelSendRESET(trudpChannelData *tcd, void* data, size_t data_length);
@@ -174,8 +175,8 @@ TRUDP_API void trudpChannelSendRESET(trudpChannelData *tcd, void* data, size_t d
  */
 TRUDP_API void trudp_ChannelSendReset(trudpChannelData *tcd);
 
-TRUDP_API void *trudpChannelProcessReceivedPacket(trudpChannelData *tcd, void *packet,
-        size_t packet_length, size_t *data_length);
+TRUDP_API int trudpChannelProcessReceivedPacket(trudpChannelData *tcd, uint8_t *data,
+        size_t packet_length);
 size_t trudpChannelSendPING(trudpChannelData *tcd, void *data, size_t data_length);
 uint32_t trudpChannelSendQueueGetTimeout(trudpChannelData *tcd,
         uint64_t current_t);
@@ -183,10 +184,10 @@ int trudpChannelSendQueueProcess(trudpChannelData *tcd, uint64_t ts,
         uint64_t *next_expected_time);
 int trudpChannelCheckDisconnected(trudpChannelData *tcd, uint64_t ts);
 size_t trudpChannelWriteQueueProcess(trudpChannelData *tcd);
+TRUDP_API void trudpRecalculateExpectedSendTime(struct trudpData *td);
 
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* TRUDP_CHANNEL_H */
-

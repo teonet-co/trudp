@@ -76,36 +76,26 @@ static void _trudpSendQueueCbProcess(EV_P_ ev_timer *w, int revents) {
 void trudpSendQueueCbStart(trudpProcessSendQueueData *psd,
         uint64_t next_expected_time) {
 
-    uint64_t tt, next_et = UINT64_MAX, ts = teoGetTimestampFull();
+    uint64_t deadline = next_expected_time ? next_expected_time : psd->td->expected_max_time;
+    if (deadline == UINT64_MAX) return;
 
-    // If next_expected_time selected (non nil)
-    if(next_expected_time) {
-        next_et = next_expected_time > ts ? next_expected_time - ts : 0;
+    // An ACK can leave an early wakeup pending. Keep it, but never let an
+    // already armed timer postpone a new, earlier retransmission.
+    if (psd->started && psd->deadline <= deadline) return;
+
+    uint64_t now = teoGetTimestampFull();
+    double delay = deadline > now ? (deadline - now) / 1000000.0 : 0.0001;
+    if (!psd->inited) {
+        ev_timer_init(&psd->process_send_queue_w, _trudpSendQueueCbProcess, delay, 0.0);
+        psd->process_send_queue_w.data = psd;
+        psd->inited = 1;
+    } else {
+        ev_timer_stop(psd->loop, &psd->process_send_queue_w);
+        ev_timer_set(&psd->process_send_queue_w, delay, 0.0);
     }
-
-    // If next_expected_time (net) or GetSendQueueTimeout
-    if((tt = (next_et != UINT64_MAX) ? next_et : trudpGetSendQueueTimeout(psd->td, ts)) != UINT32_MAX) {
-
-        double tt_d = tt / 1000000.0;
-        if(tt_d == 0.0) tt_d = 0.0001;
-
-        if(!psd->inited) {
-            ev_timer_init(&psd->process_send_queue_w, _trudpSendQueueCbProcess, tt_d, 0.0);
-            psd->process_send_queue_w.data = (void*)psd;
-            psd->inited = 1;
-        }
-        else {
-            if(!psd->started) {
-                ev_timer_stop(psd->loop, &psd->process_send_queue_w);
-                ev_timer_set(&psd->process_send_queue_w, tt_d, 0.0);
-            }
-        }
-
-        if(!psd->started) {
-            psd->started = 1;
-            ev_timer_start(psd->loop, &psd->process_send_queue_w);
-        }
-    }
+    psd->deadline = deadline;
+    psd->started = 1;
+    ev_timer_start(psd->loop, &psd->process_send_queue_w);
 }
 
 #endif

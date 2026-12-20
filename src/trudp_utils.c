@@ -24,14 +24,15 @@
 
 // Utilities functions ========================================================
 
+#include "trudp_utils.h"
+
+#include <stdarg.h>
+#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <string.h>
-//#include <time.h>
 
-#include "trudp_utils.h"
+#include "teobase/types.h"
+
 #include "trudp_const.h"
 
 #if defined(HAVE_MINGW) || defined(_WIN32)
@@ -55,12 +56,13 @@
  *
  * @return Static buffer with key ip:port:channel
  */
-char *trudpMakeKey(char *addr, int port, int channel, size_t *key_length)
+const char *trudpMakeKey(const char *addr, int port, int channel, size_t *key_length)
 {
 
     static char buf[MAX_KEY_LENGTH];
     memset(buf, 0, MAX_KEY_LENGTH);
-    size_t kl = snprintf(buf, MAX_KEY_LENGTH, "%s:%u:%u", addr, port, channel);
+    size_t kl = snprintf(buf, MAX_KEY_LENGTH, "%s:%u:%u", addr, (uint32_t)port,
+                         (uint32_t)channel);
     if(key_length) *key_length = min(kl + (8 - kl % 8), MAX_KEY_LENGTH);
 
     return buf;
@@ -164,15 +166,14 @@ struct timeval *usecToTv(struct timeval *tv, uint32_t usec) {
 
 /// modular addition for unsigneds by mod M ( returns (arg_a+arg_b) mod mod_ in range 0...mod_-1 )
 uint64_t modAddU(uint64_t arg_a, uint64_t arg_b, uint64_t mod_) {
-  int64_t sum = (arg_a % mod_) + (arg_b % mod_);
-  return (uint64_t)(sum % mod_);
+    int64_t sum = (arg_a % mod_) + (arg_b % mod_);
+    return (uint64_t)(sum % mod_);
 }
 
 /// modular subtraction for unsigneds by mod M ( returns (arg_a-arg_b) mod mod_ in range 0...mod_-1 )
 uint64_t modSubU(uint64_t arg_a, uint64_t arg_b, uint64_t mod_) {
-  int64_t sub = (arg_a % mod_) + mod_ - (arg_b % mod_);
-  return (uint64_t)(sub % mod_);
+    int64_t sub = (arg_a % mod_) + mod_ - (arg_b % mod_);
+    return (uint64_t)(sub % mod_);
 }
-
 
 #undef min
