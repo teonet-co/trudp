@@ -143,6 +143,7 @@ static void _trudpChannelFree(trudpChannelData *tcd) {
   }
 
   trudpSendQueueFree(tcd->sendQueue);
+  trudpUpdateSendTimer(tcd);
   trudpWriteQueueFree(tcd->writeQueue);
   trudpReceiveQueueFree(tcd->receiveQueue);
   _trudpChannelSetDefaults(tcd);
@@ -166,17 +167,8 @@ trudpChannelData *trudpChannelNew(struct trudpData *td, const char *remote_addre
   memset(&tcd, 0, sizeof(tcd));
 
   tcd.td = td;
-  tcd.sendQueue = trudpSendQueueNew();
-  tcd.writeQueue = trudpWriteQueueNew();
-  tcd.receiveQueue = trudpReceiveQueueNew();
   trudpUdpMakeAddr(remote_address, remote_port_i, (__SOCKADDR_ARG)&tcd.remaddr, &tcd.addrlen);
   tcd.channel = channel;
-
-  tcd.connected_f = 0;
-
-  // Set other defaults
-  _trudpChannelSetDefaults(&tcd);
-  tcd.fd = 0;
 
   // Add channel to map
   size_t channel_key_length;
@@ -184,12 +176,25 @@ trudpChannelData *trudpChannelNew(struct trudpData *td, const char *remote_addre
   const char *channel_key = trudpMakeKey(addr_ch, remote_port_i, channel, &channel_key_length);
   free((char*)addr_ch);
 
-  tcd.channel_key = ccl_malloc(channel_key_length);
+  // A duplicate creation must not replace a live map value and orphan its timer.
+  trudpChannelData *existing = (trudpChannelData *)teoMapGet(
+      td->map, (const uint8_t *)channel_key, channel_key_length, NULL);
+  if (existing != (void *)-1) return existing;
+
+  tcd.sendQueue = trudpSendQueueNew();
+  tcd.writeQueue = trudpWriteQueueNew();
+  tcd.receiveQueue = trudpReceiveQueueNew();
+  _trudpChannelSetDefaults(&tcd);
+  tcd.activity = teoQueueAdd(td->activity, NULL, sizeof(trudpSendTimer) + channel_key_length);
+  trudpSendTimer *timer = (trudpSendTimer *)tcd.activity->data;
+  timer->deadline = UINT64_MAX;
+  timer->index = SIZE_MAX;
+  timer->key_length = channel_key_length;
+  tcd.channel_key = timer->key;
   memcpy(tcd.channel_key, channel_key, channel_key_length);
   tcd.channel_key_length = channel_key_length;
 
-  trudpChannelData *tcd_return = _trudpChannelAddToMap(td, &tcd);
-  return tcd_return;
+  return _trudpChannelAddToMap(td, &tcd);
 }
 
 /**
@@ -199,6 +204,7 @@ trudpChannelData *trudpChannelNew(struct trudpData *td, const char *remote_addre
  */
 static void _trudpChannelReset(trudpChannelData *tcd) {
   _trudpChannelFree(tcd);
+  teoQueueMoveToEnd(tcd->td->activity, tcd->activity);
 }
 
 /**
@@ -214,9 +220,10 @@ void trudpChannelDestroy(trudpChannelData *tcd) {
   trudpWriteQueueDestroy(tcd->writeQueue);
   trudpReceiveQueueDestroy(tcd->receiveQueue);
 
-  char *channel_key = tcd->channel_key;
-  teoMapDelete(tcd->td->map, (uint8_t*)channel_key, tcd->channel_key_length);
-  free(channel_key);
+  trudpData *td = tcd->td;
+  teoQueueData *activity = tcd->activity;
+  teoMapDelete(td->map, (uint8_t*)tcd->channel_key, tcd->channel_key_length);
+  teoQueueDelete(td->activity, activity);
 }
 
 // ============================================================================
@@ -304,7 +311,7 @@ const char *trudpChannelMakeKey(trudpChannelData *tcd) {
 int trudpChannelCheckDisconnected(trudpChannelData *tcd, uint64_t ts) {
 
   // Disconnect channel at long last receive
-  if (tcd->lastReceived &&
+  if (tcd->lastReceived && ts > tcd->lastReceived &&
       ts - tcd->lastReceived > trudpOpt_CORE_disconnectTimeoutDelay_us) {
 
     //        log_info("TrUdp", "trudpChannelSendEvent DISCONNECTED in
@@ -367,6 +374,7 @@ static void _trudpChannelCalculateTriptime(trudpChannelData *tcd, void *packet,
  */
 static void _trudpChannelSetLastReceived(trudpChannelData *tcd) {
   tcd->lastReceived = teoGetTimestampFull();
+  teoQueueMoveToEnd(tcd->td->activity, tcd->activity);
 }
 
 /**
@@ -465,11 +473,6 @@ static void _trudpChannelIncrementStatWriteQueueSize(trudpChannelData *tcd) {
   tcd->td->stat.writeQueue.size_current++;
 }
 
-static void _updateMainExpectedTimeAndChannel(trudpChannelData *tcd, uint64_t new_expected_time) {
-    tcd->td->expected_max_time = new_expected_time;
-    tcd->td->channel_key = tcd->channel_key;
-}
-
 /**
  * Send packet
  *
@@ -495,10 +498,8 @@ static size_t _trudpChannelSendPacket(trudpChannelData *tcd,
     if (save_to_send_queue) {
         if (sendNowFlag) {
             uint64_t expected_time = _trudpChannelCalculateExpectedTime(tcd, teoGetTimestampFull(), 0);
-            if (tcd->td->expected_max_time > expected_time) {
-                _updateMainExpectedTimeAndChannel(tcd, expected_time);
-            }
             trudpSendQueueAdd(tcd->sendQueue, packet, packetLength, expected_time);
+            trudpUpdateSendTimer(tcd);
             _trudpChannelIncrementStatSendQueueSize(tcd);
         } else {
             void *packetCopy = ccl_malloc(packetLength);
@@ -618,26 +619,18 @@ int trudpChannelProcessReceivedPacket(trudpChannelData *tcd, uint8_t *data,
         trudpSendQueueDelete(tcd->sendQueue, sqd);
         tcd->td->stat.sendQueue.size_current--;
 
-        if (tcd->td->channel_key == tcd->channel_key) {
-            trudpRecalculateExpectedSendTime(tcd->td);
-        } else {
-            if (tcd->td->expected_max_time == UINT64_MAX) {
-                LTRACK_E("TrudpChannel", "expected_max_time so BIG, while we got ack from channel %s", tcd->channel_key);
-            }
-            uint64_t expected_time = trudpSendQueueGetExpectedTime(tcd->sendQueue);
-            if (tcd->td->expected_max_time > expected_time) {
-                _updateMainExpectedTimeAndChannel(tcd, expected_time);
-            }
-        }
+        trudpUpdateSendTimer(tcd);
 
         if (trudpWriteQueueSize(tcd->writeQueue) > 0) {
           trudpWriteQueueData *wqd_first =
               trudpWriteQueueGetFirst(tcd->writeQueue);
-          _trudpChannelSendPacket(tcd, wqd_first->packet_ptr,
-                                  wqd_first->packet_length, 1);
-          free(wqd_first->packet_ptr);
+          // A synchronous ACK may drain the next queued packet recursively.
+          void *pending = wqd_first->packet_ptr;
+          size_t length = wqd_first->packet_length;
           trudpWriteQueueDeleteFirst(tcd->writeQueue);
           tcd->td->stat.writeQueue.size_current--;
+          _trudpChannelSendPacket(tcd, pending, length, 1);
+          free(pending);
         }
       }
 
@@ -814,81 +807,45 @@ int trudpChannelProcessReceivedPacket(trudpChannelData *tcd, uint8_t *data,
 
 // Send queue functions ======================================================
 
-/**
- * Check send Queue elements and resend elements with expired time
- *
- * @param tcd Pointer to trudpChannelData
- * @param ts Current timestamp
- * @param next_expected_time [out] Next expected time: return expected time
- *          of next queue record or zero if not found, it may be NULL than not
- *          returned
- *
- * @return Number of resend packets or -1 if the channel was disconnected
- */
+// The global scheduler checks idle channels separately, in activity order.
+int trudpChannelResendDue(trudpChannelData *tcd, uint64_t ts) {
+  trudpSendQueueData *item = trudpSendQueueGetFirst(tcd->sendQueue);
+  if (!item || item->expected_time > ts) {
+    trudpUpdateSendTimer(tcd);
+    return 0;
+  }
+
+  // Schedule before PROCESS_SEND. A synchronous ACK can free the packet.
+  uint64_t deadline = _trudpChannelCalculateExpectedTime(tcd, ts, item->retrieves);
+  trudpSendQueueReschedule(tcd->sendQueue, item, deadline);
+  trudpUpdateSendTimer(tcd);
+  tcd->stat.packets_attempt++;
+  if (!item->retrieves) item->retrieves_start = ts;
+  item->retrieves++;
+
+  trudpPacket *packet = trudpPacketQueueDataGetPacket(item);
+  trudpPacketUpdateTimestamp(packet);
+  trudpChannelSendEvent(tcd, PROCESS_SEND, packet, item->packet_length, NULL);
+  return 1;
+}
+
 int trudpChannelSendQueueProcess(trudpChannelData *tcd, uint64_t ts,
                                  uint64_t *next_expected_time) {
+  if (next_expected_time) *next_expected_time = 0;
+  if (trudpChannelCheckDisconnected(tcd, ts) == -1) return -1;
+  if (!next_expected_time) return trudpChannelResendDue(tcd, ts);
 
-  int rv = 0;
-  trudpSendQueueData *tqd = NULL;
-
-  // Get first element from send queue and check it expected time
-  if (trudpSendQueueSize(tcd->sendQueue) &&
-      (tqd = trudpSendQueueGetFirst(tcd->sendQueue)) &&
-      tqd->expected_time <= ts) {
-
-    // Change records expected time
-    tqd->expected_time =
-        _trudpChannelCalculateExpectedTime(tcd, ts, tqd->retrieves);
-    if (tcd->td->expected_max_time > tqd->expected_time) {
-        _updateMainExpectedTimeAndChannel(tcd, tqd->expected_time);
-    } else if (tcd->td->channel_key == tcd->channel_key) {
-      trudpRecalculateExpectedSendTime(tcd->td);
-    }
-    // Move record to the end of Queue \todo or don't move record to the end of
-    // queue because it should be send first
-    // trudpPacketQueueMoveToEnd(tcd->sendQueue, tqd);
-    tcd->stat.packets_attempt++; // Attempt statistic parameter increment
-    if (!tqd->retrieves)
-      tqd->retrieves_start = ts;
-
-    tqd->retrieves++;
-    rv++;
-
-    trudpPacket* tq_packet = trudpPacketQueueDataGetPacket(tqd);
-
-    // Resend data
-    trudpPacketUpdateTimestamp(tq_packet);
-    trudpChannelSendEvent(tcd, PROCESS_SEND, tq_packet, tqd->packet_length, NULL);
-  }
-
-  // Disconnect channel at long last receive
-  if (trudpChannelCheckDisconnected(tcd, ts) == -1) {
-
-    tqd = NULL;
-    rv = -1;
-  } else {
-
-// \todo Reset this channel at long retransmit
-#if RESET_AT_LONG_RETRANSMIT
-    if (ts - tqd->retrieves_start > trudpOpt_CORE_disconnectTimeoutDelay_us) {
-      trudpChannelSendRESET(tcd, NULL, 0);
-    } else {
-#endif
-// Get next value \todo if don't move than not need to re-get it
-// tqd = trudpPacketQueueGetFirst(tcd->sendQueue);
-#if RESET_AT_LONG_RETRANSMIT
-    }
-#endif
-  }
-
-  // If record exists
-  if (next_expected_time) {
-    if (rv != -1)
-      tqd = trudpSendQueueGetFirst(tcd->sendQueue);
-    *next_expected_time = tqd ? tqd->expected_time : 0;
-  }
-
-  return rv;
+  // PROCESS_SEND may synchronously remove a channel or resize the map.
+  trudpData *td = tcd->td;
+  size_t key_length = tcd->channel_key_length;
+  uint8_t key[MAX_KEY_LENGTH];
+  memcpy(key, tcd->channel_key, key_length);
+  int resent = trudpChannelResendDue(tcd, ts);
+  tcd = (trudpChannelData *)teoMapGet(td->map, key, key_length, NULL);
+  if (tcd == (void *)-1) return -1;
+  trudpSendQueueData *first = trudpSendQueueGetFirst(tcd->sendQueue);
+  if (first) *next_expected_time = first->expected_time;
+  return resent;
 }
 
 // Write queue functions ======================================================
@@ -912,30 +869,4 @@ size_t trudpChannelWriteQueueProcess(trudpChannelData *tcd) {
   }
 
   return retval;
-}
-
-
-// Forward declare trudpData.Need some code-reorganize
-void trudpRecalculateExpectedSendTime(struct trudpData *td) {
-    teoMapIterator it;
-    teoMapElementData *el;
-    uint64_t min_time = UINT64_MAX;
-    char *min_channel_key = NULL;
-    uint64_t current_time = teoGetTimestampFull();
-    teoMapIteratorReset(&it, td->map);
-    while((el = teoMapIteratorNext(&it))) {
-        trudpChannelData *tcd = (trudpChannelData *)teoMapIteratorElementData(el, NULL);
-        uint64_t expected_time = trudpSendQueueGetExpectedTime(tcd->sendQueue);
-
-        if (expected_time <= current_time) {
-            min_time = current_time;
-            min_channel_key = tcd->channel_key;
-            break;
-        } else if (expected_time < min_time) {
-            min_time = expected_time;
-            min_channel_key = tcd->channel_key;
-        }
-    }
-    td->expected_max_time = min_time;
-    td->channel_key = min_channel_key;
 }

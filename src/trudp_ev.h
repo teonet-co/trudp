@@ -34,6 +34,7 @@
 
 #ifdef USE_LIBEV
 
+#include <stdint.h>
 #include <ev.h>
 
 /**
@@ -46,6 +47,7 @@ typedef struct trudpProcessSendQueueData {
     trudpData *td;
     struct ev_loop *loop;
     ev_timer process_send_queue_w;
+    uint64_t deadline;
 
 } trudpProcessSendQueueData;
 

@@ -74,6 +74,7 @@ trudpData *trudpInit(int fd, int port, trudpEventCb event_cb, void *user_data) {
     trudpData* trudp = (trudpData*)ccl_calloc(sizeof(trudpData));
 
     trudp->map = teoMapNew(MAP_SIZE_DEFAULT, 1);
+    trudp->activity = teoQueueNew();
     trudp->psq_data = NULL;
     trudp->user_data = user_data;
     trudp->port = port;
@@ -103,6 +104,8 @@ trudpData *trudpInit(int fd, int port, trudpEventCb event_cb, void *user_data) {
 void trudpDestroy(trudpData* td) {
     if (td != NULL) {
         trudpSendEvent(td, DESTROY, NULL, 0, NULL);
+        free(td->sendHeap);
+        teoQueueDestroy(td->activity);
         teoMapDestroy(td->map);
         free(td);
     }
@@ -155,20 +158,14 @@ void trudpChannelSendEventGotData(trudpChannelData* tcd, trudpPacket *packet) {
 }
 
 
+static trudpChannelData *timerChannel(trudpData *td, const trudpSendTimer *timer) {
+    return (trudpChannelData *)teoMapGet(td->map, (const uint8_t *)timer->key,
+                                          timer->key_length, NULL);
+}
+
 void trudpChannelDestroyChannel(trudpData *td, trudpChannelData *tcd) {
-	bool recalculate_expected_time = false;
-
-	if (td->channel_key == tcd->channel_key) {
-		recalculate_expected_time = true;
-		td->expected_max_time = UINT64_MAX;
-		td->channel_key = NULL;
-	}
-
-	trudpChannelDestroy(tcd);
-
-	if (recalculate_expected_time) {
-		trudpRecalculateExpectedSendTime(td);
-	}
+    (void)td;
+    trudpChannelDestroy(tcd);
 }
 /**
  * Destroy all trudp channels
@@ -176,14 +173,9 @@ void trudpChannelDestroyChannel(trudpData *td, trudpChannelData *tcd) {
  * @param td Pointer to trudpData
  */
 void trudpChannelDestroyAll(trudpData *td) {
-    size_t counter = teoMapSize(td->map);
-    td->expected_max_time = UINT64_MAX;
-    td->channel_key = NULL;
-    while (counter != 0) {
-        size_t data_len = 0;
-        trudpChannelData *tcd = (trudpChannelData *)teoMapGetFirst(td->map, &data_len);
-        trudpChannelDestroy(tcd);
-        --counter;
+    while (td->activity->first) {
+        trudpSendTimer *timer = (trudpSendTimer *)td->activity->first->data;
+        trudpChannelDestroy(timerChannel(td, timer));
     }
 }
 
@@ -500,39 +492,95 @@ static size_t trudp_SendQueueSize(trudpData *td) {
 }
 #endif
 
-/**
- * Check all peers send Queue elements and resend elements with expired time
- *
- * @param td Pointer to trudpData
- * @param next_et [out] Next expected time
- *
- * @return Number of resend packets
- */
-int trudpProcessSendQueue(trudpData *td, uint64_t *next_et) {
+// Index the earliest outstanding packet of each active channel. Heap entries
+// point into the activity queue, never into the relocatable channel map.
+static void setTimer(trudpData *td, size_t index, trudpSendTimer *timer) {
+    td->sendHeap[index] = timer;
+    timer->index = index;
+}
 
-    int retval, rv = 0;
-    uint64_t ts = teoGetTimestampFull(), min_expected_time, next_expected_time;
-    teoMapIterator it;
-    do {
-        retval = 0;
-        teoMapElementData *el;
-        min_expected_time = UINT64_MAX;
+static void repairHeap(trudpData *td, size_t index, trudpSendTimer *timer) {
+    trudpSendTimer **heap = td->sendHeap;
+    while (index > 0) {
+        size_t parent = (index - 1) / 2;
+        if (heap[parent]->deadline <= timer->deadline) break;
+        setTimer(td, index, heap[parent]);
+        index = parent;
+    }
+    while (index < td->sendHeapSize / 2) {
+        size_t child = 2 * index + 1;
+        if (child + 1 < td->sendHeapSize &&
+            heap[child + 1]->deadline < heap[child]->deadline)
+            ++child;
+        if (heap[child]->deadline >= timer->deadline) break;
+        setTimer(td, index, heap[child]);
+        index = child;
+    }
+    setTimer(td, index, timer);
+}
 
-        teoMapIteratorReset(&it, td->map);
+void trudpUpdateSendTimer(trudpChannelData *tcd) {
+    trudpData *td = tcd->td;
+    trudpSendTimer *timer = (trudpSendTimer *)tcd->activity->data;
+    uint64_t deadline = trudpSendQueueGetExpectedTime(tcd->sendQueue);
+    if (timer->deadline == deadline) return;
 
-        while((el = teoMapIteratorNext(&it))) {
-            trudpChannelData *tcd = (trudpChannelData *)teoMapIteratorElementData(el, NULL);
-            retval = trudpChannelSendQueueProcess(tcd, ts, &next_expected_time);
-            if(retval < 0) break;
-            if(retval > 0) rv += retval;
-            if(next_expected_time && next_expected_time < min_expected_time)
-                min_expected_time = next_expected_time;
+    timer->deadline = deadline;
+    size_t index = timer->index;
+    if (deadline == UINT64_MAX) {
+        timer->index = SIZE_MAX;
+        --td->sendHeapSize;
+        if (index < td->sendHeapSize)
+            repairHeap(td, index, td->sendHeap[td->sendHeapSize]);
+    } else {
+        if (index == SIZE_MAX) {
+            if (td->sendHeapSize == td->sendHeapCapacity) {
+                td->sendHeapCapacity = td->sendHeapCapacity ? td->sendHeapCapacity * 2 : 16;
+                td->sendHeap = ccl_realloc(td->sendHeap,
+                    td->sendHeapCapacity * sizeof(*td->sendHeap));
+            }
+            index = td->sendHeapSize++;
         }
-    } while(retval == -1 || (retval > 0 && min_expected_time <= ts));
+        repairHeap(td, index, timer);
+    }
 
-    if(next_et) *next_et = (min_expected_time != UINT64_MAX) ? min_expected_time : 0;
+    trudpSendTimer *first = td->sendHeapSize ? td->sendHeap[0] : NULL;
+    td->expected_max_time = first ? first->deadline : UINT64_MAX;
+    td->channel_key = first ? first->key : NULL;
+}
 
-    return rv;
+// Compatibility entry point for callers that explicitly request a refresh.
+// Normal sends, ACKs, resets and retries update only the affected timer.
+void trudpRecalculateExpectedSendTime(trudpData *td) {
+    teoMapIterator it;
+    teoMapElementData *el;
+    teoMapIteratorReset(&it, td->map);
+    while ((el = teoMapIteratorNext(&it)))
+        trudpUpdateSendTimer((trudpChannelData *)teoMapIteratorElementData(el, NULL));
+}
+
+int trudpProcessSendQueue(trudpData *td, uint64_t *next_et) {
+    return trudpProcessSendQueueAt(td, teoGetTimestampFull(), next_et);
+}
+
+int trudpProcessSendQueueAt(trudpData *td, uint64_t ts, uint64_t *next_et) {
+    int resent = 0;
+
+    // The disconnect callback may remove the channel. Always reread the head.
+    while (td->activity->first) {
+        teoQueueData *oldest = td->activity->first;
+        trudpChannelData *tcd = timerChannel(td, (trudpSendTimer *)oldest->data);
+        if (trudpChannelCheckDisconnected(tcd, ts) != -1) break;
+        if (td->activity->first == oldest) break;
+    }
+
+    while (td->sendHeapSize && td->sendHeap[0]->deadline <= ts) {
+        trudpChannelData *tcd = timerChannel(td, td->sendHeap[0]);
+        resent += trudpChannelResendDue(tcd, ts);
+    }
+
+    if (next_et) *next_et = td->sendHeapSize ? td->sendHeap[0]->deadline : 0;
+    return resent;
 }
 
 #ifdef RESERVED

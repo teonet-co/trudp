@@ -88,7 +88,37 @@ size_t trudpSendQueueSize(trudpSendQueue *sq) {
 trudpSendQueueData *trudpSendQueueAdd(trudpSendQueue *sq, void *packet,
         size_t packet_length, uint64_t expected_time) {
 
-    return trudpPacketQueueAdd(sq, packet, packet_length, expected_time);
+    trudpSendQueueData *item = trudpPacketQueueAdd(sq, packet, packet_length, expected_time);
+    trudpSendQueueReschedule(sq, item, expected_time);
+    return item;
+}
+
+// Keep the bounded send window ordered by deadline, even when the RTT drops.
+// Relink the existing node so the packet ID index remains valid.
+void trudpSendQueueReschedule(trudpSendQueue *sq, trudpSendQueueData *packet,
+                              uint64_t expected_time) {
+    teoQueue *q = sq->q;
+    teoQueueData *node = trudpPacketQueueDataToQueueData(packet);
+    packet->expected_time = expected_time;
+    if (node == q->last && (!node->prev ||
+        ((trudpSendQueueData *)node->prev->data)->expected_time <= expected_time))
+        return;
+
+    teoQueueRemove(q, node);
+    teoQueueData *prev = q->last;
+    while (prev && ((trudpSendQueueData *)prev->data)->expected_time > expected_time)
+        prev = prev->prev;
+
+    if (prev == q->last) {
+        teoQueuePut(q, node);
+    } else {
+        node->prev = prev;
+        node->next = prev ? prev->next : q->first;
+        node->next->prev = node;
+        if (prev) prev->next = node;
+        else q->first = node;
+        ++q->length;
+    }
 }
 
 /**

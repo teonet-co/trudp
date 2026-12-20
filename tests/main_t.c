@@ -33,6 +33,7 @@
 #include "packet_queue.h"
 #include "trudp.h"
 #include "trudp_stat.h"
+#include "trudp_ev.h"
 
 CHEAT_DECLARE(
     static void CheckPacketIsCorrect(uint8_t *packet_data,
@@ -530,4 +531,147 @@ CHEAT_TEST(trudp_send_process_received_packet,
     // Destroy TR-UDP
     trudpChannelDestroy(tcd_A);
     trudpChannelDestroy(tcd_B);
+    trudpDestroy(td_A);
+    trudpDestroy(td_B);
 )
+
+CHEAT_DECLARE(
+    static void ack_id(trudpChannelData *ch, uint32_t id) {
+        trudpSendQueueData *entry = trudpSendQueueFindById(ch->sendQueue, id);
+        cheat_assert(entry != NULL);
+        cheat_yield();
+        trudpPacket *ack = trudpPacketACKcreateNew(trudpPacketQueueDataGetPacket(entry));
+        int result = trudpChannelProcessReceivedPacket(ch, (uint8_t *)ack,
+                                                       trudpPacketACKlength());
+        trudpPacketCreatedFree(ack);
+        cheat_assert(result == 1);
+    }
+
+    static void send_sample(trudpChannelData *ch) {
+        char sample[] = "test";
+        size_t bytes = trudpChannelSendData(ch, sample, sizeof(sample));
+        cheat_assert(bytes > 0);
+    }
+)
+
+CHEAT_TEST(retry_multiple_losses,
+    trudpData *td = trudpInit(0, 0, NULL, NULL);
+    trudpChannelData *ch = trudpChannelNew(td, "127.0.0.1", 8000, 0);
+    send_sample(ch);
+    ack_id(ch, 0);
+
+    // Later sends can be due earlier if the RTT estimate falls.
+    ch->triptimeMiddle = 400000;
+    send_sample(ch);
+    ch->triptimeMiddle = 10000;
+    send_sample(ch);
+    send_sample(ch);
+    uint64_t first = trudpSendQueueFindById(ch->sendQueue, 2)->expected_time;
+    uint64_t last = trudpSendQueueFindById(ch->sendQueue, 1)->expected_time;
+    uint64_t next = 0;
+    cheat_assert(td->expected_max_time == first);
+    cheat_assert(trudpProcessSendQueueAt(td, first - 1, &next) == 0);
+    cheat_assert(next == first);
+    cheat_assert(trudpProcessSendQueueAt(td, last, &next) == 3);
+    cheat_assert(next > last);
+    cheat_assert(trudpProcessSendQueueAt(td, last, NULL) == 0);
+    for (uint32_t id = 1; id <= 3; id++) {
+        cheat_assert(trudpSendQueueFindById(ch->sendQueue, id)->retrieves == 1);
+    }
+    ack_id(ch, 3);
+    ack_id(ch, 1);
+    cheat_assert(trudpProcessSendQueueAt(td, next, NULL) == 1);
+    ack_id(ch, 2);
+    cheat_assert(trudpGetSendQueueTimeout(td, last) == UINT32_MAX);
+    cheat_assert(trudpProcessSendQueue(td, &next) == 0 && next == 0);
+    trudpChannelDestroyAll(td);
+    trudpDestroy(td);
+)
+
+CHEAT_TEST(retry_channel_resize_and_removal,
+    trudpData *td = trudpInit(0, 0, NULL, NULL);
+    const int n = 500;
+    // Growing and shrinking the map relocates channels with active timers.
+    for (int i = 0; i < n; ++i) {
+        trudpChannelData *ch = trudpChannelNew(td, "127.0.0.1", 8000 + i, 0);
+        ch->triptimeMiddle = (n - i) * 500;
+        send_sample(ch);
+    }
+    cheat_assert(td->sendHeapSize == n);
+    for (int i = 0; i < n; ++i) {
+        int port = 8000 + (i * 137) % n;
+        trudpChannelData *ch = trudpGetChannelAddr(td, "127.0.0.1", port, 0);
+        if (i % 3 == 0) ack_id(ch, 0);
+        else if (i % 3 == 1) trudpChannelDestroy(ch);
+        else {
+            trudpPacket *reset = trudpPacketRESETcreateNew(1, 0);
+            trudpChannelProcessReceivedPacket(ch, (uint8_t *)reset, trudpPacketRESETlength());
+            trudpPacketCreatedFree(reset);
+        }
+        cheat_assert(td->sendHeapSize == n - i - 1);
+        uint64_t min_time = UINT64_MAX;
+        for (size_t j = 0; j < td->sendHeapSize; ++j) {
+            cheat_assert(td->sendHeap[j]->index == j);
+            if (td->sendHeap[j]->deadline < min_time) min_time = td->sendHeap[j]->deadline;
+        }
+        cheat_assert(td->expected_max_time == min_time);
+    }
+    cheat_assert(td->channel_key == NULL);
+    trudpChannelDestroyAll(td);
+    trudpDestroy(td);
+)
+
+CHEAT_DECLARE(
+    static void retry_events(void *ptr, int event, void *data, size_t len, void *user) {
+        trudpChannelData *ch = (trudpChannelData *)ptr;
+        if (event == PROCESS_SEND && ch->stat.packets_attempt) {
+            ack_id(ch, trudpPacketGetId((trudpPacket *)data));
+        } else if (event == DISCONNECTED && len) {
+            trudpChannelDestroy(ch);
+        }
+    }
+)
+
+CHEAT_TEST(retry_synchronous_ack_and_idle_timeout,
+    trudpData *td = trudpInit(0, 0, retry_events, NULL);
+    for (int i = 0; i < 500; ++i) {
+        trudpChannelData *ch = trudpChannelNew(td, "127.0.0.1", 9000 + i, 0);
+        send_sample(ch);
+        send_sample(ch); // waits in the write queue until the first ACK
+    }
+    uint64_t next = 1;
+    uint64_t now = teoGetTimestampFull();
+    cheat_assert(trudpProcessSendQueueAt(td, now + MAX_RTT, &next) == 500);
+    cheat_assert(next == 0 && td->sendHeapSize == 0);
+    cheat_assert(td->stat.sendQueue.size_current == 0);
+    cheat_assert(td->stat.writeQueue.size_current == 0);
+    cheat_assert(trudpProcessSendQueueAt(td, now + 30000000, NULL) == 0);
+    cheat_assert(teoMapSize(td->map) == 0);
+    trudpDestroy(td);
+)
+
+#ifdef USE_LIBEV
+CHEAT_TEST(retry_rearm_earlier_timer,
+    trudpData *td = trudpInit(0, 0, NULL, NULL);
+    trudpProcessSendQueueData psd = {0};
+    psd.loop = ev_loop_new(EVFLAG_NOENV);
+    psd.td = td;
+    trudpChannelData *slow = trudpChannelNew(td, "127.0.0.1", 8000, 0);
+    trudpChannelData *fast = trudpChannelNew(td, "127.0.0.1", 8001, 0);
+    slow->triptimeMiddle = 400000;
+    send_sample(slow);
+    trudpSendQueueCbStart(&psd, 0);
+    double previous = ev_timer_remaining(psd.loop, &psd.process_send_queue_w);
+    fast->triptimeMiddle = 10000;
+    send_sample(fast);
+    trudpSendQueueCbStart(&psd, 0);
+    cheat_assert(ev_timer_remaining(psd.loop, &psd.process_send_queue_w) < previous);
+    cheat_assert(psd.deadline == trudpSendQueueGetExpectedTime(fast->sendQueue));
+    ack_id(fast, 0);
+    cheat_assert(td->channel_key == slow->channel_key);
+    ev_timer_stop(psd.loop, &psd.process_send_queue_w);
+    ev_loop_destroy(psd.loop);
+    trudpChannelDestroyAll(td);
+    trudpDestroy(td);
+)
+#endif

@@ -200,6 +200,14 @@ typedef struct trudpStatData {
 
 } trudpStatData;
 
+// One stable allocation per channel. The map can move its values on resize.
+typedef struct trudpSendTimer {
+    uint64_t deadline;
+    size_t index; // SIZE_MAX when the channel has no packets in flight
+    size_t key_length;
+    char key[];
+} trudpSendTimer;
+
 /**
  * Trudp Data Structure
  */
@@ -223,6 +231,11 @@ typedef struct trudpData {
     unsigned long long started;
 
     size_t writeQueueIdx;
+
+    teoQueue *activity; // owns the timers, least recently active first
+    trudpSendTimer **sendHeap;
+    size_t sendHeapSize;
+    size_t sendHeapCapacity;
 
 } trudpData;
 
@@ -253,6 +266,9 @@ TRUDP_API void trudpChannelDestroyAll(trudpData *td);
 TRUDP_API trudpChannelData *trudpGetChannel(trudpData *td, __CONST_SOCKADDR_ARG addr, socklen_t addr_len,
         int channel);
 
+TRUDP_INTERNAL int trudpChannelResendDue(trudpChannelData *tcd, uint64_t ts);
+TRUDP_INTERNAL int trudpProcessSendQueueAt(trudpData *td, uint64_t ts, uint64_t *next_et);
+TRUDP_INTERNAL void trudpUpdateSendTimer(trudpChannelData *tcd);
 TRUDP_INTERNAL void trudpChannelSendEventGotData(trudpChannelData *tcd, trudpPacket *packet);
 TRUDP_API bool trudpIsPacketPing(uint8_t* data, size_t packet_length);
 

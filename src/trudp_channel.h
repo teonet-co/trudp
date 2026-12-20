@@ -153,6 +153,7 @@ typedef struct trudpChannelData {
     // Cached channel unique string key
     char *channel_key;
     size_t channel_key_length;
+    teoQueueData *activity; // stable trudpSendTimer and channel key
 
 } trudpChannelData;
 

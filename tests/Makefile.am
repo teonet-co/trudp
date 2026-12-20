@@ -1,6 +1,6 @@
 AM_CFLAGS = \
 	-g -Wall \
-	-std=gnu11 \
+	-std=gnu11 -DUSE_LIBEV \
 	-I../libs/teobase/include \
 	-I../libs/teoccl/include \
 	-I../src

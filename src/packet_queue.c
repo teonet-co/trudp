@@ -175,7 +175,11 @@ trudpPacketQueueData *trudpPacketQueueFindById(trudpPacketQueue *tq,
     size_t data_len;
     uint8_t *data = teoMapGet(tq->idx, (uint8_t*)&id, sizeof(id), &data_len);
     if(data == (uint8_t*)-1) return NULL;
-    return *((trudpPacketQueueData **) data);
+    // The map stores the pointer immediately after a four-byte ID.
+    // Its address need not be aligned for a pointer on 64-bit targets.
+    trudpPacketQueueData *entry;
+    memcpy(&entry, data, sizeof(entry));
+    return entry;
 }
 
 /**

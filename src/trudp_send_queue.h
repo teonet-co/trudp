@@ -122,6 +122,8 @@ trudpSendQueueData *trudpSendQueueFindById(trudpSendQueue *sq, uint32_t id);
 
 trudpSendQueueData *trudpSendQueueGetFirst(trudpSendQueue *sq);
 
+void trudpSendQueueReschedule(trudpSendQueue *sq, trudpSendQueueData *packet,
+                              uint64_t expected_time);
 uint32_t trudpSendQueueGetTimeout(trudpSendQueue *sq, uint64_t current_t);
 uint64_t trudpSendQueueGetExpectedTime(trudpSendQueue *sq);
 #ifdef __cplusplus
